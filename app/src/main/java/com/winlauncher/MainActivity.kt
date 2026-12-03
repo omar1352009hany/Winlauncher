@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -27,11 +28,15 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class AppItem(val label: String, val pkg: String, val icon: Drawable)
+data class AppItem(val label: String, val pkg: String, val icon: Drawable) {
+    fun drawable(): Drawable = icon.constantState?.newDrawable() ?: icon
+}
 
 class WinLogo(c: Context) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0, 164, 239) }
@@ -54,12 +59,15 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var root: FrameLayout
     private lateinit var wallpaper: ImageView
+    private lateinit var desktop: GridLayout
     private lateinit var taskbar: FrameLayout
     private lateinit var buttons: LinearLayout
     private lateinit var clock: TextView
     private lateinit var startMenu: LinearLayout
     private lateinit var search: EditText
     private lateinit var appList: ListView
+    private lateinit var pinnedBox: LinearLayout
+    private lateinit var pinnedRow: LinearLayout
     private var allApps: List<AppItem> = emptyList()
     private var shownApps: List<AppItem> = emptyList()
     private val handler = Handler(Looper.getMainLooper())
@@ -81,6 +89,8 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("win", MODE_PRIVATE)
@@ -93,9 +103,11 @@ class MainActivity : Activity() {
         }
         root.addView(wallpaper, FrameLayout.LayoutParams(-1, -1))
 
-        val icons = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
-        icons.setMargins(dp(24), dp(16), 0, 0)
-        root.addView(buildDesktopIcons(), icons)
+        desktop = GridLayout(this)
+        desktop.orientation = GridLayout.VERTICAL
+        val dlp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
+        dlp.setMargins(dp(24), dp(16), 0, 0)
+        root.addView(desktop, dlp)
 
         buildStartMenu()
         root.addView(startMenu)
@@ -112,6 +124,8 @@ class MainActivity : Activity() {
         super.onResume()
         loadApps()
         filterApps(search.text.toString())
+        refreshPinned()
+        refreshDesktop()
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -149,9 +163,12 @@ class MainActivity : Activity() {
             .sortedBy { it.label.lowercase() }
     }
 
+    private fun findApp(pkg: String): AppItem? = allApps.firstOrNull { it.pkg == pkg }
+
     private fun filterApps(q: String) {
         shownApps = if (q.isBlank()) allApps else allApps.filter { it.label.contains(q.trim(), ignoreCase = true) }
         (appList.adapter as BaseAdapter).notifyDataSetChanged()
+        pinnedBox.visibility = if (q.isBlank()) View.VISIBLE else View.GONE
     }
 
     private fun launch(app: AppItem) {
@@ -160,261 +177,384 @@ class MainActivity : Activity() {
         if (i != null) startActivity(i)
     }
 
-    // ---------- Desktop ----------
-    private fun buildDesktopIcons(): View {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        fun item(emoji: String, name: String, action: () -> Unit) {
-            val v = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                setOnClickListener { hideStart(); action() }
-            }
-            v.addView(TextView(this).apply { text = emoji; textSize = 28f; gravity = Gravity.CENTER })
-            v.addView(TextView(this).apply {
-                text = name
-                textSize = 11f
-                setTextColor(Color.WHITE)
-                setShadowLayer(4f, 0f, 1f, Color.BLACK)
-                gravity = Gravity.CENTER
-            })
-            col.addView(v, LinearLayout.LayoutParams(dp(76), -2))
+    // ---------- Saved data ----------
+    private fun loadDesktop(): JSONArray {
+        return try {
+            JSONArray(prefs.getString("desktop", "[]") ?: "[]")
+        } catch (e: Exception) {
+            JSONArray()
         }
-        item("⚙️", "Settings") { startActivity(Intent(Settings.ACTION_SETTINGS)) }
-        item("🖼️", "Wallpaper") { showWallpaperDialog() }
-        return col
+    }
+
+    private fun saveDesktop(a: JSONArray) {
+        prefs.edit().putString("desktop", a.toString()).apply()
+    }
+
+    private fun loadPinned(): MutableList<String> {
+        return try {
+            val a = JSONArray(prefs.getString("pinned", "[]") ?: "[]")
+            (0 until a.length()).map { a.getString(it) }.toMutableList()
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun savePinned(l: List<String>) {
+        prefs.edit().putString("pinned", JSONArray(l).toString()).apply()
+    }
+
+    // ---------- UI helpers ----------
+    private fun appIcon(app: AppItem): View = ImageView(this).apply { setImageDrawable(app.drawable()) }
+
+    private fun emojiIcon(e: String): View = TextView(this).apply {
+        text = e
+        textSize = 28f
+        gravity = Gravity.CENTER
+    }
+
+    private fun folderIcon(apps: List<AppItem>): View {
+        val f = FrameLayout(this)
+        f.background = GradientDrawable().apply {
+            setColor(Color.argb(110, 255, 255, 255))
+            cornerRadius = dp(10).toFloat()
+        }
+        val g = GridLayout(this)
+        g.columnCount = 2
+        for (a in apps.take(4)) {
+            val iv = ImageView(this)
+            iv.setImageDrawable(a.drawable())
+            val lp = GridLayout.LayoutParams()
+            lp.width = dp(18)
+            lp.height = dp(18)
+            lp.setMargins(dp(2), dp(2), dp(2), dp(2))
+            g.addView(iv, lp)
+        }
+        f.addView(g, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        return f
+    }
+
+    private fun cell(icon: View, label: String, click: () -> Unit, longClick: (() -> Unit)?): View {
+        val v = LinearLayout(this)
+        v.orientation = LinearLayout.VERTICAL
+        v.gravity = Gravity.CENTER_HORIZONTAL
+        v.setPadding(dp(4), dp(6), dp(4), dp(4))
+        v.setOnClickListener { click() }
+        if (longClick != null) v.setOnLongClickListener { longClick(); true }
+        v.addView(icon, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val t = TextView(this)
+        t.text = label
+        t.textSize = 11f
+        t.setTextColor(Color.WHITE)
+        t.setShadowLayer(4f, 0f, 1f, Color.BLACK)
+        t.gravity = Gravity.CENTER
+        t.maxLines = 1
+        t.ellipsize = TextUtils.TruncateAt.END
+        v.addView(t, LinearLayout.LayoutParams(-1, -2))
+        return v
+    }
+
+    // ---------- Desktop ----------
+    private fun addDesktopCell(v: View) {
+        val lp = GridLayout.LayoutParams()
+        lp.width = dp(76)
+        lp.height = dp(84)
+        desktop.addView(v, lp)
+    }
+
+    private fun refreshDesktop() {
+        desktop.removeAllViews()
+        val rows = ((resources.displayMetrics.heightPixels - dp(48) - dp(24)) / dp(84)).coerceAtLeast(1)
+        desktop.rowCount = rows
+
+        addDesktopCell(cell(emojiIcon("⚙️"), "Settings", { hideStart(); startActivity(Intent(Settings.ACTION_SETTINGS)) }, null))
+        addDesktopCell(cell(emojiIcon("🖼️"), "Wallpaper", { hideStart(); showWallpaperDialog() }, null))
+
+        val arr = loadDesktop()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("t") == "app") {
+                val app = findApp(o.optString("p")) ?: continue
+                addDesktopCell(cell(appIcon(app), app.label, { launch(app) }, { confirmRemove(i, app.label) }))
+            } else {
+                val name = o.optString("n", "Folder")
+                val pk = o.optJSONArray("a") ?: JSONArray()
+                val apps = (0 until pk.length()).mapNotNull { findApp(pk.getString(it)) }
+                addDesktopCell(cell(folderIcon(apps), name, { hideStart(); openFolder(i) }, { folderMenu(i) }))
+            }
+        }
+    }
+
+    private fun confirmRemove(idx: Int, label: String) {
+        AlertDialog.Builder(this)
+            .setMessage("Remove \"$label\" from desktop?")
+            .setPositiveButton("Remove") { _, _ -> removeDesktopAt(idx) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun removeDesktopAt(idx: Int) {
+        val all = loadDesktop()
+        all.remove(idx)
+        saveDesktop(all)
+        refreshDesktop()
+    }
+
+    private fun addToDesktop(pkg: String) {
+        val all = loadDesktop()
+        for (i in 0 until all.length()) {
+            val o = all.getJSONObject(i)
+            if (o.optString("t") == "app" && o.optString("p") == pkg) {
+                toast("Already on desktop")
+                return
+            }
+        }
+        val n = JSONObject()
+        n.put("t", "app")
+        n.put("p", pkg)
+        all.put(n)
+        saveDesktop(all)
+        refreshDesktop()
+        toast("Added to desktop")
     }
 
     private fun showDesktopMenu() {
         hideStart()
-        val items = arrayOf("🖼️ Change wallpaper", "🪟 Switch Windows 10 / 11", "⚙️ Settings")
+        val items = arrayOf("🖼️ Change wallpaper", "📁 New folder", "🪟 Switch Windows 10 / 11", "⚙️ Settings")
         AlertDialog.Builder(this).setItems(items) { _, w ->
             when (w) {
                 0 -> showWallpaperDialog()
-                1 -> toggleStyle()
-                2 -> startActivity(Intent(Settings.ACTION_SETTINGS))
+                1 -> newFolder()
+                2 -> toggleStyle()
+                3 -> startActivity(Intent(Settings.ACTION_SETTINGS))
             }
         }.show()
+    }
+
+    // ---------- Folders ----------
+    private fun pickApps(title: String, preselected: Set<String>, onDone: (List<String>) -> Unit) {
+        val apps = allApps
+        val names = apps.map { it.label }.toTypedArray()
+        val checked = BooleanArray(apps.size) { preselected.contains(apps[it].pkg) }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMultiChoiceItems(names, checked) { _, i, c -> checked[i] = c }
+            .setPositiveButton("OK") { _, _ ->
+                onDone(apps.filterIndexed { i, _ -> checked[i] }.map { it.pkg })
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun newFolder() {
+        hideStart()
+        val input = EditText(this)
+        input.hint = "Folder name"
+        input.setSingleLine()
+        AlertDialog.Builder(this)
+            .setTitle("New folder")
+            .setView(input)
+            .setPositiveButton("Next") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "New folder" }
+                pickApps("Choose apps for \"$name\"", emptySet()) { pkgs ->
+                    val all = loadDesktop()
+                    val o = JSONObject()
+                    o.put("t", "folder")
+                    o.put("n", name)
+                    o.put("a", JSONArray(pkgs))
+                    all.put(o)
+                    saveDesktop(all)
+                    refreshDesktop()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun updateFolder(idx: Int, pkgs: List<String>) {
+        val all = loadDesktop()
+        val o = all.optJSONObject(idx) ?: return
+        o.put("a", JSONArray(pkgs))
+        saveDesktop(all)
+        refreshDesktop()
+    }
+
+    private fun renameFolder(idx: Int) {
+        val all = loadDesktop()
+        val o = all.optJSONObject(idx) ?: return
+        val input = EditText(this)
+        input.setText(o.optString("n", ""))
+        input.setSingleLine()
+        AlertDialog.Builder(this)
+            .setTitle("Rename folder")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                o.put("n", input.text.toString().trim().ifEmpty { "Folder" })
+                saveDesktop(all)
+                refreshDesktop()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun folderMenu(idx: Int) {
+        val items = arrayOf("Open", "Rename", "Delete folder")
+        AlertDialog.Builder(this).setItems(items) { _, w ->
+            when (w) {
+                0 -> openFolder(idx)
+                1 -> renameFolder(idx)
+                2 -> removeDesktopAt(idx)
+            }
+        }.show()
+    }
+
+    private fun openFolder(idx: Int) {
+        val o = loadDesktop().optJSONObject(idx) ?: return
+        val name = o.optString("n", "Folder")
+        val arr = o.optJSONArray("a") ?: JSONArray()
+        val pkgs = (0 until arr.length()).map { arr.getString(it) }
+        val apps = pkgs.mapNotNull { findApp(it) }
+        var dialog: AlertDialog? = null
+
+        val grid = GridLayout(this)
+        grid.columnCount = 4
+        if (apps.isEmpty()) {
+            val empty = TextView(this)
+            empty.text = "Empty folder. Tap \"Edit apps\"."
+            empty.setTextColor(Color.LTGRAY)
+            empty.textSize = 13f
+            empty.setPadding(dp(8), dp(12), dp(8), dp(12))
+            grid.addView(empty)
+        }
+        for (a in apps) {
+            val c = cell(appIcon(a), a.label, { dialog?.dismiss(); launch(a) }, {
+                AlertDialog.Builder(this)
+                    .setMessage("Remove ${a.label} from this folder?")
+                    .setPositiveButton("Remove") { _, _ ->
+                        updateFolder(idx, pkgs.filter { it != a.pkg })
+                        dialog?.dismiss()
+                        openFolder(idx)
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            })
+            val lp = GridLayout.LayoutParams()
+            lp.width = dp(76)
+            grid.addView(c, lp)
+        }
+
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(12), dp(12), dp(12), dp(8))
+        box.background = GradientDrawable().apply {
+            setColor(Color.argb(245, 38, 38, 48))
+            cornerRadius = dp(14).toFloat()
+        }
+        val title = TextView(this)
+        title.text = name
+        title.textSize = 16f
+        title.setTextColor(Color.WHITE)
+        title.setPadding(dp(6), 0, 0, dp(8))
+        box.addView(title)
+        box.addView(grid)
+
+        dialog = AlertDialog.Builder(this)
+            .setView(box)
+            .setPositiveButton("Edit apps") { _, _ ->
+                pickApps("Apps in \"$name\"", pkgs.toSet()) { sel ->
+                    updateFolder(idx, sel)
+                    openFolder(idx)
+                }
+            }
+            .setNeutralButton("Rename") { _, _ -> renameFolder(idx) }
+            .setNegativeButton("Delete") { _, _ -> removeDesktopAt(idx) }
+            .show()
+    }
+
+    private fun addToFolder(pkg: String) {
+        val all = loadDesktop()
+        val idxs = mutableListOf<Int>()
+        val names = mutableListOf<String>()
+        for (i in 0 until all.length()) {
+            val o = all.getJSONObject(i)
+            if (o.optString("t") == "folder") {
+                idxs.add(i)
+                names.add(o.optString("n", "Folder"))
+            }
+        }
+        if (idxs.isEmpty()) {
+            toast("Create a folder first: long-press the desktop, then New folder")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add to folder")
+            .setItems(names.toTypedArray()) { _, w ->
+                val idx = idxs[w]
+                val fo = all.getJSONObject(idx)
+                val a = fo.optJSONArray("a") ?: JSONArray()
+                val list = (0 until a.length()).map { a.getString(it) }.toMutableList()
+                if (!list.contains(pkg)) list.add(pkg)
+                updateFolder(idx, list)
+                toast("Added to folder")
+            }
+            .show()
+    }
+
+    // ---------- App menu (long-press) ----------
+    private fun showAppMenu(app: AppItem) {
+        val pinned = loadPinned().contains(app.pkg)
+        val items = arrayOf(
+            if (pinned) "📌 Unpin from Start" else "📌 Pin to Start",
+            "🖥️ Add to desktop",
+            "📁 Add to folder",
+            "ℹ️ App info"
+        )
+        AlertDialog.Builder(this).setTitle(app.label).setItems(items) { _, w ->
+            when (w) {
+                0 -> togglePin(app.pkg)
+                1 -> addToDesktop(app.pkg)
+                2 -> addToFolder(app.pkg)
+                3 -> {
+                    hideStart()
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.pkg}")))
+                }
+            }
+        }.show()
+    }
+
+    private fun togglePin(pkg: String) {
+        val l = loadPinned()
+        if (l.contains(pkg)) {
+            l.remove(pkg)
+            toast("Unpinned")
+        } else {
+            l.add(pkg)
+            toast("Pinned to Start")
+        }
+        savePinned(l)
+        refreshPinned()
+    }
+
+    private fun refreshPinned() {
+        pinnedRow.removeAllViews()
+        val apps = loadPinned().mapNotNull { findApp(it) }
+        if (apps.isEmpty()) {
+            val hint = TextView(this)
+            hint.text = "Long-press any app below to pin it here"
+            hint.textSize = 11f
+            hint.setTextColor(Color.GRAY)
+            hint.setPadding(dp(4), dp(10), 0, dp(10))
+            pinnedRow.addView(hint)
+        } else {
+            for (a in apps) {
+                pinnedRow.addView(
+                    cell(appIcon(a), a.label, { launch(a) }, { showAppMenu(a) }),
+                    LinearLayout.LayoutParams(dp(68), -2)
+                )
+            }
+        }
     }
 
     // ---------- Taskbar ----------
     private fun buildTaskbar() {
         taskbar = FrameLayout(this)
-        buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        taskbar.addView(buttons, FrameLayout.LayoutParams(-2, -1))
-        clock = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 11f
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(16), 0)
-        }
-        taskbar.addView(clock, FrameLayout.LayoutParams(-2, -1, Gravity.END))
-        handler.post(tick)
-    }
-
-    // ---------- Start menu ----------
-    private fun buildStartMenu() {
-        startMenu = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(14), dp(14), dp(14), dp(8))
-        }
-        search = EditText(this).apply {
-            hint = "Type here to search"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.LTGRAY)
-            setSingleLine()
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
-            setPadding(dp(12), 0, dp(12), 0)
-            background = GradientDrawable().apply {
-                setColor(Color.argb(90, 255, 255, 255))
-                cornerRadius = dp(8).toFloat()
-            }
-            addTextChangedListener(object : TextWatcher {
-                override fun afterTextChanged(s: Editable?) { filterApps(s?.toString() ?: "") }
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            })
-        }
-        appList = ListView(this).apply {
-            divider = null
-            adapter = object : BaseAdapter() {
-                override fun getCount(): Int = shownApps.size
-                override fun getItem(position: Int): Any = shownApps[position]
-                override fun getItemId(position: Int): Long = position.toLong()
-                override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                    val app = shownApps[position]
-                    val row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(8), dp(6), dp(8), dp(6))
-                    }
-                    row.addView(ImageView(this@MainActivity).apply { setImageDrawable(app.icon) }, LinearLayout.LayoutParams(dp(34), dp(34)))
-                    row.addView(TextView(this@MainActivity).apply {
-                        text = app.label
-                        setTextColor(Color.WHITE)
-                        textSize = 14f
-                        setPadding(dp(12), 0, 0, 0)
-                    })
-                    return row
-                }
-            }
-            setOnItemClickListener { _, _, pos, _ -> launch(shownApps[pos]) }
-        }
-        val footer = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
-        }
-        fun fbtn(t: String, a: () -> Unit) {
-            footer.addView(TextView(this).apply {
-                text = t
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                setPadding(dp(6), dp(8), dp(6), dp(8))
-                setOnClickListener { a() }
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        fbtn("⚙️ Settings") { hideStart(); startActivity(Intent(Settings.ACTION_SETTINGS)) }
-        fbtn("🖼️ Wallpaper") { hideStart(); showWallpaperDialog() }
-        fbtn("🪟 Win 10/11") { toggleStyle() }
-
-        startMenu.addView(search, LinearLayout.LayoutParams(-1, dp(42)))
-        startMenu.addView(appList, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
-        startMenu.addView(footer, LinearLayout.LayoutParams(-1, -2))
-    }
-
-    private fun showStart() {
-        search.setText("")
-        startMenu.visibility = View.VISIBLE
-    }
-
-    private fun hideStart() {
-        if (startMenu.visibility == View.VISIBLE) {
-            startMenu.visibility = View.GONE
-            search.clearFocus()
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.hideSoftInputFromWindow(search.windowToken, 0)
-        }
-    }
-
-    private fun toggleStart() {
-        if (startMenu.visibility == View.VISIBLE) hideStart() else showStart()
-    }
-
-    // ---------- Style (Windows 10 / 11) ----------
-    private fun toggleStyle() {
-        val next = if (prefs.getString("style", "11") == "11") "10" else "11"
-        prefs.edit().putString("style", next).apply()
-        hideStart()
-        applyStyle()
-        Toast.makeText(this, "Windows $next style", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun applyStyle() {
-        val w11 = prefs.getString("style", "11") == "11"
-        val barH = dp(48)
-
-        taskbar.setBackgroundColor(if (w11) Color.argb(235, 30, 30, 38) else Color.argb(245, 18, 18, 18))
-        taskbar.layoutParams = FrameLayout.LayoutParams(-1, barH, Gravity.BOTTOM)
-
-        buttons.layoutParams = FrameLayout.LayoutParams(-2, -1, if (w11) Gravity.CENTER_HORIZONTAL else Gravity.START)
-        buttons.removeAllViews()
-        buttons.addView(WinLogo(this).apply { setOnClickListener { toggleStart() } }, LinearLayout.LayoutParams(dp(48), -1))
-
-        if (w11) {
-            buttons.addView(TextView(this).apply {
-                text = "🔍"
-                textSize = 18f
-                gravity = Gravity.CENTER
-                setOnClickListener { showStart() }
-            }, LinearLayout.LayoutParams(dp(48), -1))
-        } else {
-            buttons.addView(TextView(this).apply {
-                text = "  🔍  Type here to search"
-                textSize = 13f
-                setTextColor(Color.rgb(60, 60, 60))
-                gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply { setColor(Color.rgb(235, 235, 235)) }
-                setOnClickListener { showStart() }
-            }, LinearLayout.LayoutParams(dp(190), -1))
-        }
-
-        val h = minOf(dp(440), resources.displayMetrics.heightPixels - barH - dp(16))
-        startMenu.background = GradientDrawable().apply {
-            setColor(if (w11) Color.argb(245, 38, 38, 48) else Color.argb(250, 28, 28, 28))
-            cornerRadius = if (w11) dp(14).toFloat() else 0f
-        }
-        val g = if (w11) (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL) else (Gravity.BOTTOM or Gravity.START)
-        startMenu.layoutParams = FrameLayout.LayoutParams(dp(340), h, g).apply {
-            bottomMargin = if (w11) barH + dp(8) else barH
-        }
-    }
-
-    // ---------- Wallpaper ----------
-    private fun showWallpaperDialog() {
-        val names = arrayOf("📁 Choose from gallery") + gradients.map { it.first }
-        AlertDialog.Builder(this).setTitle("Wallpaper").setItems(names) { _, which ->
-            if (which == 0) {
-                pickImage()
-            } else {
-                prefs.edit().putString("wp", "g:${which - 1}").apply()
-                applyWallpaper()
-            }
-        }.show()
-    }
-
-    private fun pickImage() {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        }
-        startActivityForResult(i, PICK_IMAGE)
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == PICK_IMAGE && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (e: Exception) {
-            }
-            prefs.edit().putString("wp", "u:$uri").apply()
-            applyWallpaper()
-        }
-    }
-
-    private fun applyWallpaper() {
-        val wp = prefs.getString("wp", "g:0") ?: "g:0"
-        if (wp.startsWith("u:")) {
-            val bmp = decode(Uri.parse(wp.substring(2)))
-            if (bmp != null) {
-                wallpaper.setImageBitmap(bmp)
-                return
-            }
-        }
-        val idx = (wp.removePrefix("g:").toIntOrNull() ?: 0).coerceIn(0, gradients.size - 1)
-        wallpaper.setImageDrawable(GradientDrawable(GradientDrawable.Orientation.TL_BR, gradients[idx].second))
-    }
-
-    private fun decode(uri: Uri): Bitmap? {
-        return try {
-            val dm = resources.displayMetrics
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            var s = 1
-            while (bounds.outWidth / (s * 2) >= dm.widthPixels && bounds.outHeight / (s * 2) >= dm.heightPixels) s *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = s }
-            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-        } catch (e: Exception) {
-            null
-        }
-    }
-}
+        buttons = LinearLayou
